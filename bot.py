@@ -277,7 +277,7 @@ MENU_BACK = "audio_back"
 
 
 # Deploy qaysi versiyada ishlayotganini logdan bilish uchun.
-BUILD_VERSION = "2026-11-19.07"
+BUILD_VERSION = "2026-11-30.01"
 
 # Diagnostika: /status endpoint va watchdog uchun jonli holat.
 STARTED_AT = time.time()
@@ -1172,10 +1172,14 @@ def square_filter(size, mode, trim=""):
         f"fps={FPS_CAP},"
     )
     if mode == "cover":
+        # unsharp: 638px ga kichraytirilganda lanczos yumshoqroq ko'rinadi;
+        # 0.35 juda yumshoq kuchaytirish — detalni qaytaradi, hoshiya
+        # (halo) yasamaydi.
         return (
             head +
             "crop='trunc(min(iw,ih)/2)*2':'trunc(min(iw,ih)/2)*2',"
-            f"scale={size}:{size}:flags=lanczos,setsar=1,format=yuv420p[v]"
+            f"scale={size}:{size}:flags=lanczos,"
+            "unsharp=3:3:0.35:3:3:0.0,setsar=1,format=yuv420p[v]"
         )
     # fit: butun kadr o'rtada, atrofi shu videoning xiralashtirilgan nusxasi.
     # Na cho'ziladi, na kesiladi — dumaloqning chetlari ham bo'sh qolmaydi.
@@ -1188,7 +1192,7 @@ def square_filter(size, mode, trim=""):
         "gblur=sigma=3,scale=" + str(size) + ":" + str(size) + ":flags=bilinear,"
         "eq=brightness=-0.10[bgb];"
         f"[fg]scale={size}:{size}:force_original_aspect_ratio=decrease:"
-        "flags=lanczos[fgs];"
+        "flags=lanczos,unsharp=3:3:0.35:3:3:0.0[fgs];"
         "[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[v]"
     )
 
@@ -1279,14 +1283,16 @@ def make_square_video(input_path, output_path):
     # qolardi. Endi davomiylikka qarab eng yuqori sifatdan boshlaymiz; hajm
     # oshib ketsa CRF'ni bosqichma-bosqich pasaytiramiz (har +3 CRF hajmni
     # taxminan 40% kamaytiradi, kodlash vaqti esa o'zgarmaydi).
-    if seconds <= 20:
+    # 638px kvadrat uchun crf 15 taxminan 0.33 MB/s beradi, ya'ni 30 s gacha
+    # 12 MB chegarasiga bemalol sig'adi. Shu sabab yuqori sifat oralig'i
+    # 20 s dan 30 s ga, keyingi pog'ona esa 35 s dan 42 s ga cho'zildi —
+    # 23-40 soniyali videolar avval bekorga crf 18/20 da kodlanardi.
+    if seconds <= 30:
         crf = 15.0
-    elif seconds <= 35:
-        crf = 18.0
-    elif seconds <= 50:
-        crf = 20.0
+    elif seconds <= 42:
+        crf = 17.0
     else:
-        crf = 22.0
+        crf = 19.0
 
     for attempt in range(4):
         print(f"[SQUARE] sifat: crf {crf:.0f} ({attempt + 1}-urinish)")
