@@ -277,7 +277,7 @@ MENU_BACK = "audio_back"
 
 
 # Deploy qaysi versiyada ishlayotganini logdan bilish uchun.
-BUILD_VERSION = "2026-11-19.06"
+BUILD_VERSION = "2026-11-19.07"
 
 # Diagnostika: /status endpoint va watchdog uchun jonli holat.
 STARTED_AT = time.time()
@@ -1120,7 +1120,21 @@ LOW_CPU = CPU_COUNT < 1.5
 # xira/katak ko'rinadi. Shuning uchun har doim "veryfast" + CRF 18 — bu
 # amalda "asl sifat" darajasi, tezlik esa bitta kodlash hisobiga yetarli.
 ENCODE_PRESET = "veryfast"
-VIDEO_CRF = "18"
+# CRF 18 -> 17: harakatda detallar aniqroq qoladi (hajm ~15% oshadi, lekin
+# dumaloq videoda 12 MB chegarasi alohida tekshiriladi — shuning uchun
+# sifatni oldindan tushirishning hojati yo'q).
+VIDEO_CRF = "17"
+# x264 ning sifat sozlamalari: deblock=-1 blok chegaralarini yumshatib
+# xiralashtirish o'rniga detalni saqlaydi; aq-mode=3 tekis joylarga (osmon,
+# devor, fon) ko'proq bit beradi — shu joylar "kvadrat-kvadrat" bo'lib
+# ko'rinmaydi. Tezlikka ta'siri ~1-2% (preset o'zgarmaydi).
+X264_DETAIL = "aq-mode=3:aq-strength=1.1:deblock=-1,-1"
+# Rang metama'lumoti: telefonda video yuvilgan/xira emas, to'g'ri rangda
+# ko'rinishi uchun chiqishga bt709 belgisi qo'yiladi.
+COLOR_TAGS = (
+    "-colorspace", "bt709", "-color_primaries", "bt709",
+    "-color_trc", "bt709", "-color_range", "tv",
+)
 ENCODE_THREADS = "1" if LOW_CPU else str(max(1, min(4, int(CPU_COUNT))))
 # Kuchsiz CPU da kadr chastotasini 24 ga tushiramiz — vaqt ~25% qisqaradi,
 # dumaloq videoda ko'zga deyarli sezilmaydi.
@@ -1174,7 +1188,7 @@ def square_filter(size, mode, trim=""):
         "gblur=sigma=3,scale=" + str(size) + ":" + str(size) + ":flags=bilinear,"
         "eq=brightness=-0.10[bgb];"
         f"[fg]scale={size}:{size}:force_original_aspect_ratio=decrease:"
-        "flags=bilinear[fgs];"
+        "flags=lanczos[fgs];"
         "[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[v]"
     )
 
@@ -1250,27 +1264,55 @@ def make_square_video(input_path, output_path):
             # veryfast + crf 17: o'lchovda "fast/crf18" dan ~3.5x tez,
             # sifat deyarli bir xil (SSIM 0.9975 / 0.9980)
             "-c:v", "libx264", "-preset", ENCODE_PRESET, *rate_args,
-            "-threads", ENCODE_THREADS,
+            "-threads", ENCODE_THREADS, "-x264-params", X264_DETAIL,
             "-profile:v", "high", "-level", "4.2", "-pix_fmt", "yuv420p",
+            *COLOR_TAGS,
             "-c:a", "aac", "-b:a", "96k",
             "-movflags", "+faststart", "-max_muxing_queue_size", "1024",
             output_path,
         ]
 
-    # 1-urinish: eng yaxshi sifat (crf 20) + bitrate shifti. crf sifatni
-    # saqlaydi, maxrate esa fayl 12 MB dan oshib ketmasligini kafolatlaydi —
-    # shu sabab odatda bitta kodlash yetadi (tez).
-    run_ffmpeg(build([
-        "-crf", VIDEO_CRF,
-        "-maxrate", f"{int(budget_kbps * 1.1)}k",
-        "-bufsize", f"{budget_kbps * 2}k",
-    ], SQUARE_SIZE))
-    if os.path.getsize(output_path) <= NOTE_SAFE_BYTES:
-        return
+    # SIFAT: dumaloq video 638px bo'lib, telefonda katta ko'rinadi — shuning
+    # uchun kodlashda imkon qadar yuqori sifat kerak. O'lchov (12 s, 720p
+    # manba): crf 18 = 3.6 MB, crf 15 = 4.9 MB, crf 13 = 5.8 MB. Ya'ni 12 MB
+    # chegarasi qisqa videolarda umuman ishlatilmay, natija keraksiz xira
+    # qolardi. Endi davomiylikka qarab eng yuqori sifatdan boshlaymiz; hajm
+    # oshib ketsa CRF'ni bosqichma-bosqich pasaytiramiz (har +3 CRF hajmni
+    # taxminan 40% kamaytiradi, kodlash vaqti esa o'zgarmaydi).
+    if seconds <= 20:
+        crf = 15.0
+    elif seconds <= 35:
+        crf = 18.0
+    elif seconds <= 50:
+        crf = 20.0
+    else:
+        crf = 22.0
 
-    # 2-urinish: hajm sig'madi — davomiylikka qarab bitrate hisoblab siqamiz.
-    # Kadr kesilmaydi: faqat sifat/hajm moslanadi, dumaloq videoning asosiy
-    # qismi to'liq saqlanadi.
+    for attempt in range(4):
+        print(f"[SQUARE] sifat: crf {crf:.0f} ({attempt + 1}-urinish)")
+        run_ffmpeg(build([
+            "-crf", f"{crf:.0f}",
+            # maxrate faqat keskin sakrashlarni ushlab turadi; 1.1x juda tor
+            # edi va x264 ni sun'iy xiralashtirardi. Hajm baribir pastda
+            # aniq o'lchanadi.
+            "-maxrate", f"{int(budget_kbps * 1.35)}k",
+            "-bufsize", f"{budget_kbps * 3}k",
+        ], SQUARE_SIZE))
+        current = os.path.getsize(output_path)
+        if current <= NOTE_SAFE_BYTES:
+            print(
+                f"[SQUARE] tayyor: crf {crf:.0f}, "
+                f"{current / 1048576:.1f} MB, {SQUARE_SIZE}px"
+            )
+            return
+        print(
+            f"[SQUARE] {current / 1048576:.1f} MB — 12 MB chegarasidan oshdi, "
+            f"crf {crf:.0f} -> {crf + 3:.0f}"
+        )
+        crf += 3.0
+
+    # Oxirgi chora: CRF bilan sig'madi — aniq bitrate bilan siqamiz.
+    # Kadr kesilmaydi: faqat sifat/hajm moslanadi.
     video_kbps = budget_kbps
 
     # Natija haqiqatan 12 MB dan kichik bo'lguncha siqamiz. Har safar
@@ -1424,9 +1466,10 @@ def _encode_rectangle(input_path, output_path, video_filter, rate_args=()):
         "-map", "0:v:0", "-map", "0:a:0?",
         "-vf", video_filter,
         "-c:v", "libx264", "-preset", ENCODE_PRESET, "-crf", VIDEO_CRF,
-        "-threads", ENCODE_THREADS,
+        "-threads", ENCODE_THREADS, "-x264-params", X264_DETAIL,
         *rate_args,
         "-profile:v", "high", "-level", "4.2", "-pix_fmt", "yuv420p",
+        *COLOR_TAGS,
         "-c:a", "aac", "-b:a", "128k",
         "-movflags", "+faststart", "-max_muxing_queue_size", "1024",
         output_path,
@@ -1472,7 +1515,9 @@ RECT_MAX_MB = max(45, min(MAX_SEND_MB - 4, 950))
 # Bitrate yetmasa kadr o'lchamini ham tushiramiz: 1080px ni 1 Mbit/s bilan
 # kodlasa video xira bo'ladi, o'sha bitrate'da 640px esa aniq ko'rinadi.
 # (eng kam bitrate, kenglik) — yuqoridan pastga.
-RECT_WIDTH_LADDER = ((5000, 1920), (2800, 1280), (1600, 960), (0, 640))
+# 1080p o'rniga eng ko'p 1280px: telefonda farqi bilinmaydi, lekin kodlash
+# ~2 barobar tez va fayl kichik (yuklash ham tezroq).
+RECT_WIDTH_LADDER = ((5000, 1280), (2800, 1280), (1600, 960), (0, 640))
 
 
 def rectangle_bitrate_kbps(info):
@@ -1524,18 +1569,23 @@ def make_rectangle_video(input_path, output_path):
             f"[RECT] dumaloq qism kesiladi: tomon {side:.2f}, "
             f"x {left:.2f}, y {top:.2f}"
         )
-        # Kesilgandan keyingi haqiqiy kenglik — undan kattalashtirmaymiz.
+        # Kesilgandan keyingi haqiqiy kenglik. Dumaloq video 638px bo'lsa
+        # ichki kvadrat ~451px qoladi: telefon ekranida cho'zilib xira
+        # ko'rinadi. Bitrate chegarasi bo'lmasa lanczos bilan 720px gacha
+        # kattalashtiramiz va yengil unsharp beramiz — pleyerning bilinear
+        # cho'zishidan ko'ra aniqroq chiqadi.
         crop_width = int(info[0] * side) if info else 0
         width = rectangle_scale_width(crop_width, kbps)
-        if rate_args:
-            print(f"[RECT] sifat: {width}px, {max(600, kbps)} kbps")
+        if not rate_args and width < 720:
+            width = 720
+        print(f"[RECT] sifat: {width}px")
         _encode_rectangle(
             input_path,
             output_path,
             (
                 f"crop='trunc(iw*{side}/2)*2':'trunc(ih*{side}/2)*2':"
                 f"'trunc(iw*{left}/2)*2':'trunc(ih*{top}/2)*2',"
-                f"scale=w='min({width},trunc(iw/2)*2)':h=-2:flags=lanczos,"
+                f"scale=w={width}:h=-2:flags=lanczos,unsharp=3:3:0.3,"
                 "setsar=1,format=yuv420p"
             ),
             rate_args,
