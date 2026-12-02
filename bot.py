@@ -64,6 +64,24 @@ try:
 except Exception:  # pragma: no cover
     YTDLP_LIB = False
 
+# Instagram 2026.07 dan anonim so'rovlarni brauzer barmoq izi (TLS
+# impersonation) bo'lmasa login sahifasiga qaytaradi. curl_cffi shu imkoniyatni
+# beradi; bo'lmasa bot avvalgidek urinadi (ko'pi bilan Instagram xato beradi).
+IMPERSONATE_TARGET = None
+IMPERSONATE_AVAILABLE = False
+if YTDLP_LIB:
+    try:
+        # curl_cffi bo'lmasa impersonation ishlamaydi va urinish yt-dlp ni
+        # butunlay yiqitadi — shuning uchun ikkalasi birga tekshiriladi.
+        import curl_cffi  # noqa: F401
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+
+        IMPERSONATE_TARGET = ImpersonateTarget("chrome")
+        IMPERSONATE_AVAILABLE = True
+    except Exception:  # pragma: no cover - eski yt-dlp yoki curl_cffi yo'q
+        IMPERSONATE_TARGET = None
+        IMPERSONATE_AVAILABLE = False
+
 # --- SOZLAMALAR (muhit o'zgaruvchilaridan) ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -277,7 +295,7 @@ MENU_BACK = "audio_back"
 
 
 # Deploy qaysi versiyada ishlayotganini logdan bilish uchun.
-BUILD_VERSION = "2026-11-30.01"
+BUILD_VERSION = "2026-12-01.01"
 
 # Diagnostika: /status endpoint va watchdog uchun jonli holat.
 STARTED_AT = time.time()
@@ -3050,6 +3068,27 @@ def yt_cookies_file():
     return None
 
 
+def ig_cookies_file():
+    """Instagram uchun cookies fayli (bo'lsa).
+
+    Instagram anonim so'rovlarni cheklab qo'yganda ("You have exceeded the
+    rate-limit for accessing posts anonymously") yagona ishonchli yo'l —
+    tizimga kirgan sessiya cookie'si. Render'da Secret File sifatida
+    /etc/secrets/instagram_cookies.txt qilib qo'yiladi.
+    """
+    for path in (
+        os.environ.get("IG_COOKIES_FILE", ""),
+        os.environ.get("INSTAGRAM_COOKIES_FILE", ""),
+        "/etc/secrets/instagram_cookies.txt",
+        "/etc/secrets/cookies.txt",
+        os.path.join(BASE_DIR, "instagram_cookies.txt"),
+        os.path.join(BASE_DIR, "cookies.txt"),
+    ):
+        if path and os.path.isfile(path) and os.path.getsize(path) > 0:
+            return path
+    return None
+
+
 def fit_for_telegram(input_path, workdir, limit_mb=None):
     """Har qanday o'lchamdagi videoni Telegram yubora oladigan holatga keltiradi.
 
@@ -3123,6 +3162,10 @@ def fit_for_telegram(input_path, workdir, limit_mb=None):
 
 def is_youtube_url(url):
     return "youtube.com" in url or "youtu.be" in url
+
+
+def is_instagram_url(url):
+    return "instagram.com" in url or "instagr.am" in url
 
 
 # YouTube datacenter IP'larni tekshiradi; bitta mijoz ishlamasa boshqasini
@@ -3315,7 +3358,11 @@ def _yt_options(url, workdir, client=None):
     proxy = resolve_proxy(url)
     if proxy:
         options["proxy"] = proxy
-    cookies = yt_cookies_file()
+    # Instagram: brauzer barmoq izi bilan so'rov yuboriladi (aks holda login
+    # sahifasiga qaytariladi). "plain" mijozi — impersonationsiz zaxira urinish.
+    if is_instagram_url(url) and IMPERSONATE_TARGET is not None and client != "plain":
+        options["impersonate"] = IMPERSONATE_TARGET
+    cookies = ig_cookies_file() if is_instagram_url(url) else yt_cookies_file()
     if cookies:
         # Render "Secret Files" faqat o'qish uchun mount qilinadi, yt-dlp esa
         # ish oxirida cookie faylini qayta yozmoqchi bo'ladi (OSError: Read-only
@@ -3327,7 +3374,7 @@ def _yt_options(url, workdir, client=None):
         except OSError as error:
             print(f"[YTDLP] cookie nusxalanmadi ({error}); asl fayl ishlatiladi")
             options["cookiefile"] = cookies
-    if client and client != "default":
+    if is_youtube_url(url) and client and client != "default":
         options["extractor_args"] = {"youtube": {"player_client": [client]}}
     return options
 
@@ -3343,13 +3390,26 @@ def _is_bot_check(error):
             "confirm you're not a bot",
             "player response",
             "http error 429",
+            # Instagram: anonim chegara / login devori / bo'sh javob
+            "rate-limit",
+            "exceeded the rate limit",
+            "redirected to the login page",
+            "login required",
+            "empty media response",
+            "requested content is not available",
         )
     )
 
 
 def download_by_url(url, workdir):
     """Havoladan videoni yuklaydi va (fayl yo'li, sarlavha) qaytaradi."""
-    clients = YOUTUBE_CLIENTS if is_youtube_url(url) else ("default",)
+    if is_youtube_url(url):
+        clients = YOUTUBE_CLIENTS
+    elif is_instagram_url(url):
+        # Avval brauzer barmoq izi bilan, ishlamasa oddiy urinish.
+        clients = ("default", "plain")
+    else:
+        clients = ("default",)
     info = None
     last_error = None
     for client in clients:
@@ -3359,7 +3419,10 @@ def download_by_url(url, workdir):
             break
         except Exception as error:  # noqa: BLE001 - mijozni almashtirib ko'ramiz
             last_error = error
-            if not _is_bot_check(error):
+            # "impersonate target is not available" ham qayta urinishga sabab:
+            # keyingi mijoz oddiy (impersonationsiz) so'rov yuboradi.
+            retryable = _is_bot_check(error) or "impersonate" in str(error).lower()
+            if not retryable:
                 raise
             print(f"[YTDLP] {client} mijozida bloklandi, keyingisiga o'tamiz")
     if info is None:
@@ -3521,7 +3584,18 @@ def link_job(message, url, status_message_id):
             "Havola ochiq (private emas) ekanini tekshirib, qayta urinib ko'ring."
         )
         lowered = reason.lower()
-        if "login" in lowered or "cookies" in lowered or "private" in lowered:
+        if is_instagram_url(url) and (
+            "rate-limit" in lowered or "login" in lowered or "private" in lowered
+        ):
+            text = (
+                "❌ Instagram bu videoni serverdan yuklashga ruxsat bermadi "
+                "(anonim chegara yoki login talabi).\n\n"
+                "✅ Videoni <b>to'g'ridan-to'g'ri yuboring</b> — konvertatsiya "
+                "ishlaydi.\n"
+                "✅ Admin: Render → Secret Files ga <code>instagram_cookies.txt</code> "
+                "qo'shsa, Instagram havolalari yana ishlaydi."
+            )
+        elif "login" in lowered or "cookies" in lowered or "private" in lowered:
             text = (
                 "❌ Bu video yopiq (private) yoki login talab qiladi — "
                 "uni yuklab bo'lmadi."
@@ -3958,6 +4032,7 @@ def status_snapshot():
         "pending_updates": telegram_pending_count(),
         "ffmpeg": ffmpeg_ready(),
         "ffprobe": bool(FFPROBE_PATH),
+        "impersonate": IMPERSONATE_AVAILABLE,
         "yt_dlp": YTDLP_LIB,
         "cookies": bool(yt_cookies_file()),
         "proxy": bool(yt_proxy()) or bool(_proxy_state["value"]),
